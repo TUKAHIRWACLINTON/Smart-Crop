@@ -1,0 +1,163 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Transform: AWS::Serverless-2016-10-31
+Description: 'PotatoGuard - AWS Serverless Backend Infrastructure'
+
+Globals:
+  Function:
+    Timeout: 30
+    MemorySize: 512
+    Runtime: python3.9
+    Environment:
+      Variables:
+        SAGEMAKER_ENDPOINT: !Ref SageMakerEndpoint
+        DYNAMODB_TABLE: !Ref DynamoDBTable
+        S3_BUCKET: !Ref S3BucketImages
+        AWS_REGION_NAME: !Ref AWS::Region
+
+Parameters:
+  SageMakerEndpoint:
+    Type: String
+    Default: potatoguard-endpoint
+    Description: Name of the SageMaker endpoint for the CNN model
+
+  DynamoDBTable:
+    Type: String
+    Default: potatoguard-detections
+    Description: Name of the DynamoDB table for storing detections
+
+  S3BucketImages:
+    Type: String
+    Default: potatoguard-images
+    Description: Name of the S3 bucket for storing leaf images
+
+Resources:
+  # ===== DYNAMODB TABLE =====
+  
+  DynamoDBDetectionsTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: !Ref DynamoDBTable
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - AttributeName: detectionId
+          AttributeType: S
+        - AttributeName: farmerId
+          AttributeType: S
+        - AttributeName: timestamp
+          AttributeType: S
+      KeySchema:
+        - AttributeName: detectionId
+          KeyType: HASH
+      GlobalSecondaryIndexes:
+        - IndexName: farmerId-index
+          KeySchema:
+            - AttributeName: farmerId
+              KeyType: HASH
+            - AttributeName: timestamp
+              KeyType: RANGE
+          Projection:
+            ProjectionType: ALL
+
+  # ===== S3 BUCKET =====
+  
+  S3ImageBucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      BucketName: !Ref S3BucketImages
+      VersioningConfiguration:
+        Status: Enabled
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+
+  # ===== LAMBDA FUNCTIONS =====
+  
+  DetectFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: PotatoGuard-Detect
+      CodeUri: detect/
+      Handler: handler.lambda_handler
+      Policies:
+        - DynamoDBCrudPolicy:
+            TableName: !Ref DynamoDBTable
+        - S3CrudPolicy:
+            BucketName: !Ref S3BucketImages
+        - Version: '2012-10-17'
+          Statement:
+            - Effect: Allow
+              Action:
+                - sagemaker:InvokeEndpoint
+              Resource: !Sub 'arn:aws:sagemaker:${AWS::Region}:${AWS::AccountId}:endpoint/${SageMakerEndpoint}'
+      Events:
+        DetectAPI:
+          Type: Api
+          Properties:
+            RestApiId: !Ref ApiGateway
+            Path: /detect
+            Method: POST
+
+  HistoryFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: PotatoGuard-History
+      CodeUri: history/
+      Handler: handler.lambda_handler
+      Policies:
+        - DynamoDBReadPolicy:
+            TableName: !Ref DynamoDBTable
+      Events:
+        HistoryAPI:
+          Type: Api
+          Properties:
+            RestApiId: !Ref ApiGateway
+            Path: /history/{farmerId}
+            Method: GET
+
+  ReportFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: PotatoGuard-Report
+      CodeUri: report/
+      Handler: handler.lambda_handler
+      Policies:
+        - DynamoDBReadPolicy:
+            TableName: !Ref DynamoDBTable
+      Events:
+        ReportAPI:
+          Type: Api
+          Properties:
+            RestApiId: !Ref ApiGateway
+            Path: /report/{detectionId}
+            Method: GET
+
+  # ===== API GATEWAY =====
+  
+  ApiGateway:
+    Type: AWS::Serverless::Api
+    Properties:
+      Name: PotatoGuard-API
+      StageName: prod
+      Cors:
+        AllowMethods: "'GET, POST, OPTIONS'"
+        AllowHeaders: "'Content-Type, Authorization'"
+        AllowOrigin: "'*'"
+
+Outputs:
+  ApiEndpoint:
+    Description: API Gateway endpoint URL
+    Value: !Sub 'https://${ApiGateway}.execute-api.${AWS::Region}.amazonaws.com/prod'
+
+  DetectFunctionArn:
+    Description: ARN of Detect Lambda function
+    Value: !GetAtt DetectFunction.Arn
+
+  HistoryFunctionArn:
+    Description: ARN of History Lambda function
+    Value: !GetAtt HistoryFunction.Arn
+
+  ReportFunctionArn:
+    Description: ARN of Report Lambda function
+    Value: !GetAtt ReportFunction.Arn
